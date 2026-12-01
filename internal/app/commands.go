@@ -405,7 +405,7 @@ func (a *App) CmdRestore(ctx context.Context, update *telegram.Update, args []st
 		return err
 	}
 	if a.RepoExists(name) {
-		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repository `%s` is already configured. Use `/set` or `/reload`.", name))
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repository `%s` is already configured. Use `/set`.", name))
 		return err
 	}
 	status, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Restoring `%s`...", name))
@@ -418,7 +418,7 @@ func (a *App) CmdRestore(ctx context.Context, update *telegram.Update, args []st
 	}
 	defer release()
 	if a.RepoExists(name) {
-		a.editStatus(lockCtx, status, fmt.Sprintf("Repository `%s` is already configured. Use `/set` or `/reload`.", name))
+		a.editStatus(lockCtx, status, fmt.Sprintf("Repository `%s` is already configured. Use `/set`.", name))
 		return nil
 	}
 	baseContainer := a.BaseContainer()
@@ -692,6 +692,20 @@ func (a *App) CmdUnmount(ctx context.Context, update *telegram.Update, args []st
 	return a.changeMount(ctx, update, strings.TrimSpace(args[0]), false)
 }
 
+// stopRepo removes a repository's containers while keeping its state.
+func (a *App) stopRepo(ctx context.Context, name string) (bool, error) {
+	repo, ok := a.Repo(name)
+	if !ok {
+		return false, nil
+	}
+	a.removeRepoContainers(ctx, name, repo)
+	if err := a.Store.UpdateRepoContainerIDs(name, "", ""); err != nil {
+		return true, err
+	}
+	a.clearRepoPendingPlans(ctx, name)
+	return true, nil
+}
+
 // CmdStop implements /stop.
 func (a *App) CmdStop(ctx context.Context, update *telegram.Update, args []string) error {
 	if !a.Authorized(update) {
@@ -715,17 +729,64 @@ func (a *App) CmdStop(ctx context.Context, update *telegram.Update, args []strin
 		return err
 	}
 	defer release()
-	repo, ok := a.Repo(name)
-	if !ok {
+	existed, err := a.stopRepo(lockCtx, name)
+	if !existed {
 		a.editStatus(lockCtx, status, fmt.Sprintf("Repo `%s` does not exist.", name))
 		return nil
 	}
-	a.removeRepoContainers(lockCtx, name, repo)
-	if err := a.Store.UpdateRepoContainerIDs(name, "", ""); err != nil {
+	if err != nil {
 		return err
 	}
-	a.clearRepoPendingPlans(lockCtx, name)
 	a.editStatus(lockCtx, status, fmt.Sprintf("Stopped `%s`: containers removed, repository state kept.", name))
+	return nil
+}
+
+// CmdStopAll implements /stopall.
+func (a *App) CmdStopAll(ctx context.Context, update *telegram.Update, args []string) error {
+	if !a.Authorized(update) {
+		return nil
+	}
+	names := a.RepoKeys()
+	if len(names) == 0 {
+		_, err := a.replyMarkdown(ctx, update, "No repositories configured yet. Use `/create`.")
+		return err
+	}
+	total := len(names)
+	status, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Stopping all %d repositories...", total))
+	if err != nil {
+		return err
+	}
+	var stopped, failed, skipped []string
+	for index, name := range names {
+		if !a.RepoExists(name) {
+			skipped = append(skipped, name)
+			continue
+		}
+		a.editStatus(ctx, status, fmt.Sprintf("Stopping `%s` (%d/%d)...", name, index+1, total))
+		lockCtx, release, err := a.Locks.Acquire(ctx, name)
+		if err != nil {
+			failed = append(failed, name)
+			continue
+		}
+		existed, stopErr := a.stopRepo(lockCtx, name)
+		release()
+		switch {
+		case !existed:
+			skipped = append(skipped, name)
+		case stopErr != nil:
+			failed = append(failed, name)
+		default:
+			stopped = append(stopped, name)
+		}
+	}
+	summary := fmt.Sprintf("Stopped %d/%d repositories.", len(stopped), total)
+	if len(failed) > 0 {
+		summary += "\nFailed: " + quoteList(failed)
+	}
+	if len(skipped) > 0 {
+		summary += "\nSkipped (no longer configured): " + quoteList(skipped)
+	}
+	a.editStatus(ctx, status, summary)
 	return nil
 }
 
@@ -834,106 +895,6 @@ func (a *App) CmdPurge(ctx context.Context, update *telegram.Update, args []stri
 	default:
 		a.editStatus(lockCtx, status, fmt.Sprintf("Repository `%s` was purged from disk and its containers removed.", name))
 	}
-	return nil
-}
-
-func (a *App) reloadRepo(ctx context.Context, status *telegram.Message, name string) (bool, bool) {
-	repo, ok := a.Repo(name)
-	if !ok {
-		return false, false
-	}
-	a.removeRepoContainers(ctx, name, repo)
-	a.clearRepoPendingPlans(ctx, name)
-	ok, _ = a.setupRepo(ctx, status, name, repo.URL)
-	return ok, true
-}
-
-// CmdReload implements /reload.
-func (a *App) CmdReload(ctx context.Context, update *telegram.Update, args []string) error {
-	if !a.Authorized(update) {
-		return nil
-	}
-	if len(args) == 0 {
-		_, err := a.replyMarkdown(ctx, update, "Usage: `/reload {name}`")
-		return err
-	}
-	name := strings.TrimSpace(args[0])
-	if !a.RepoExists(name) {
-		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repo `%s` does not exist.", name))
-		return err
-	}
-	status, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Reloading `%s`...", name))
-	if err != nil {
-		return err
-	}
-	lockCtx, release, err := a.Locks.Acquire(ctx, name)
-	if err != nil {
-		return err
-	}
-	defer release()
-	ok, existed := a.reloadRepo(lockCtx, status, name)
-	if !existed {
-		a.editStatus(lockCtx, status, fmt.Sprintf("Repo `%s` does not exist.", name))
-		return nil
-	}
-	if !ok {
-		return nil
-	}
-	chatID, _ := messageTarget(update)
-	a.RemovePendingPlanButton(lockCtx, chatID)
-	if err := a.SetActiveContext(chatID, name); err != nil {
-		return err
-	}
-	a.editStatus(lockCtx, status, fmt.Sprintf("Repository `%s` reloaded and set as active context!\nModel configured: `%s`", name, a.ModelForRepo(name)))
-	return nil
-}
-
-// CmdReloadAll implements /reloadall.
-func (a *App) CmdReloadAll(ctx context.Context, update *telegram.Update, args []string) error {
-	if !a.Authorized(update) {
-		return nil
-	}
-	names := a.RepoKeys()
-	if len(names) == 0 {
-		_, err := a.replyMarkdown(ctx, update, "No repositories configured yet. Use `/create`.")
-		return err
-	}
-	total := len(names)
-	status, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Reloading all %d repositories...", total))
-	if err != nil {
-		return err
-	}
-	var reloaded, failed, skipped []string
-	for index, name := range names {
-		if !a.RepoExists(name) {
-			skipped = append(skipped, name)
-			continue
-		}
-		a.editStatus(ctx, status, fmt.Sprintf("Reloading `%s` (%d/%d)...", name, index+1, total))
-		lockCtx, release, err := a.Locks.Acquire(ctx, name)
-		if err != nil {
-			failed = append(failed, name)
-			continue
-		}
-		ok, existed := a.reloadRepo(lockCtx, status, name)
-		release()
-		switch {
-		case !existed:
-			skipped = append(skipped, name)
-		case ok:
-			reloaded = append(reloaded, name)
-		default:
-			failed = append(failed, name)
-		}
-	}
-	summary := fmt.Sprintf("Reloaded %d/%d repositories.", len(reloaded), total)
-	if len(failed) > 0 {
-		summary += "\nFailed: " + quoteList(failed)
-	}
-	if len(skipped) > 0 {
-		summary += "\nSkipped (no longer configured): " + quoteList(skipped)
-	}
-	a.editStatus(ctx, status, summary)
 	return nil
 }
 

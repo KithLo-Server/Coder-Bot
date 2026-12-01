@@ -166,74 +166,48 @@ func TestMountAndUnmountRecreateWorker(t *testing.T) {
 	}
 }
 
-func TestReloadStopsContainersAndSyncs(t *testing.T) {
+func TestStopAllStopsContainersAndKeepsState(t *testing.T) {
 	env := newTestEnv(t)
-	worker := env.addRepo("repo")
-	env.app.SetSession(1, "repo", "session-1")
-	env.base.execFunc = func(options docker.ExecOptions) (docker.ExecResult, error) {
-		if inspectScript(options) {
-			return docker.ExecResult{Output: []byte("git\n")}, nil
-		}
-		if gitScript(options) {
-			if strings.Contains(options.Cmd[2], "remote.origin.url") {
-				return docker.ExecResult{Output: []byte("https://example.com/repo\n")}, nil
-			}
-			return docker.ExecResult{ExitCode: 0}, nil
-		}
-		return docker.ExecResult{}, nil
-	}
-	if err := env.app.CmdReload(env.ctx, env.message("/reload repo", 1), []string{"repo"}); err != nil {
-		t.Fatal(err)
-	}
-	if worker.removed == 0 {
-		t.Fatal("old worker should be removed")
-	}
-	if len(env.docker.runCalls) != 0 {
-		t.Fatalf("run calls = %d", len(env.docker.runCalls))
-	}
-	repo, _ := env.app.Repo("repo")
-	if repo.ContainerID != "" || repo.ShellContainerID != "" {
-		t.Fatalf("container ids = %q/%q", repo.ContainerID, repo.ShellContainerID)
-	}
-	if env.app.ActiveRepo(1) != "repo" {
-		t.Fatal("reload should set active")
-	}
-	if got := env.app.Session(1, "repo"); got != "session-1" {
-		t.Fatalf("session = %q", got)
-	}
-}
-
-func TestReloadAllSummarizes(t *testing.T) {
-	env := newTestEnv(t)
-	env.addRepo("one")
-	env.addRepo("two")
+	one := env.addRepo("one")
+	two := env.addRepo("two")
+	env.app.SetActiveContext(1, "one")
 	env.app.SetSession(1, "one", "session-one")
 	env.app.SetSession(1, "two", "session-two")
-	env.base.execFunc = func(options docker.ExecOptions) (docker.ExecResult, error) {
-		if inspectScript(options) {
-			return docker.ExecResult{Output: []byte("git\n")}, nil
-		}
-		if gitScript(options) {
-			if strings.Contains(options.Cmd[2], "remote.origin.url") {
-				if strings.Contains(options.Cmd[2], "/two") {
-					return docker.ExecResult{Output: []byte("https://example.com/two\n")}, nil
-				}
-				return docker.ExecResult{Output: []byte("https://example.com/one\n")}, nil
-			}
-			return docker.ExecResult{ExitCode: 0}, nil
-		}
-		return docker.ExecResult{}, nil
+	if err := env.app.CmdStopAll(env.ctx, env.message("/stopall", 1), nil); err != nil {
+		t.Fatal(err)
 	}
-	env.app.CmdReloadAll(env.ctx, env.message("/reloadall", 1), nil)
-	if len(env.docker.runCalls) != 0 {
-		t.Fatalf("run calls = %d", len(env.docker.runCalls))
+	if one.removed == 0 || two.removed == 0 {
+		t.Fatalf("workers not removed: one=%d two=%d", one.removed, two.removed)
 	}
-	last := env.tg.edits[len(env.tg.edits)-1].Text
-	if !strings.Contains(last, "Reloaded 2/2") {
-		t.Fatalf("summary = %q", last)
+	if !env.app.RepoExists("one") || !env.app.RepoExists("two") {
+		t.Fatal("stopall should keep repositories")
+	}
+	if env.app.ActiveRepo(1) != "one" {
+		t.Fatalf("active = %q", env.app.ActiveRepo(1))
+	}
+	for _, name := range []string{"one", "two"} {
+		repo, _ := env.app.Repo(name)
+		if repo.ContainerID != "" || repo.ShellContainerID != "" {
+			t.Fatalf("%s container ids = %q/%q", name, repo.ContainerID, repo.ShellContainerID)
+		}
 	}
 	if env.app.Session(1, "one") != "session-one" || env.app.Session(1, "two") != "session-two" {
 		t.Fatalf("sessions = %q/%q", env.app.Session(1, "one"), env.app.Session(1, "two"))
+	}
+	last := env.tg.edits[len(env.tg.edits)-1].Text
+	if !strings.Contains(last, "Stopped 2/2") {
+		t.Fatalf("summary = %q", last)
+	}
+}
+
+func TestStopAllWithoutRepositories(t *testing.T) {
+	env := newTestEnv(t)
+	if err := env.app.CmdStopAll(env.ctx, env.message("/stopall", 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	last := env.tg.messages[len(env.tg.messages)-1].Text
+	if !strings.Contains(last, "No repositories configured") {
+		t.Fatalf("reply = %q", last)
 	}
 }
 

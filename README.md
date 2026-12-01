@@ -4,7 +4,7 @@ A Go Telegram bot that runs the [OpenCode](https://opencode.ai) CLI inside per-r
 
 ## Features
 
-- **Repository management** — create, select, inspect, reload, and stop repositories from Telegram.
+- **Repository management** — create, select, inspect, and stop repositories from Telegram.
 - **OpenCode sessions** — plan mode (`/ask`, plain text) and build mode (`/code`, `#`), with conversation continuity per chat and repository.
 - **Execute Plan & Commit** — plan responses carry a button that re-runs OpenCode in build mode on the same session with an instruction to commit the result.
 - **Model selection** — interactive `/model` picker and `/think` variant selection, driven by an `OPENCODE_MODELS` catalog.
@@ -161,9 +161,8 @@ The worker and shell images are fixed:
 | `/mount <name>` | Mount another configured repository's checkout at `/opt/<name>` in the active repository's worker and shell. |
 | `/unmount <name>` | Remove a repository previously mounted with `/mount` from the active worker and shell. |
 | `/stop <name>` | Stop and remove the repository's worker and shell containers, keeping its bot state, OpenCode sessions, and checkout on disk. |
+| `/stopall` | Stop and remove the worker and shell containers of every repository, keeping their bot state, OpenCode sessions, and checkouts on disk. Containers start again on first use. |
 | `/purge <name>` | Delete the repository's checkout from disk using the base container, including checkouts of previously stopped or purged repos (refused if changes are not pushed, no remote can be verified, or the checkout is not a git repository). Use `/restore` to re-adopt a checkout that is still on disk. |
-| `/reload <name>` | Stop and remove the worker and shell, refresh the checkout with a fast-forward pull in the base, and keep its OpenCode sessions. Containers start again on first use. |
-| `/reloadall` | Stop and remove the containers and refresh the checkout of every repository, keeping their OpenCode sessions. Containers start again on first use. |
 | `/upgrade` | Pull the latest worker and shell images, replace containers still running older images while keeping their OpenCode sessions, then prune unused old images. |
 | `/dl <path>` | Download a file or a compressed directory (up to 50 MB) from the active checkout in the shell container. |
 | `/ul <path>` | Upload an attached file to a destination in the active checkout through the shell container. |
@@ -183,7 +182,7 @@ Plain text messages run plan mode. Text starting with `#` runs build mode with t
 
 Paths passed to `/dl`, `/ul`, and `/sh` are resolved relative to `/workspace` inside the active repository's shell container unless they start with `/`.
 
-`/mount <name>` exposes another configured repository's checkout inside the active repository's worker and shell at `/opt/<name>`, so OpenCode sessions and `/sh` can read and edit it. Mounts are stored per repository and survive `/reload`. Because Docker bind mounts are fixed at container creation, mounting or unmounting recreates both child containers; OpenCode sessions and git state are preserved.
+`/mount <name>` exposes another configured repository's checkout inside the active repository's worker and shell at `/opt/<name>`, so OpenCode sessions and `/sh` can read and edit it. Mounts are stored per repository and survive `/stop`. Because Docker bind mounts are fixed at container creation, mounting or unmounting recreates both child containers; OpenCode sessions and git state are preserved.
 
 ### Plan mode and commits
 
@@ -255,9 +254,9 @@ Secrets and variables are supplied through GitHub Actions secrets/variables, not
 ## Data and security
 
 - Repository definitions, per-chat active contexts, command sets, and OpenCode session IDs are persisted in the SQLite database `$DATA_DIR/repos_state.db` (WAL mode; `-wal` and `-shm` sidecar files may appear alongside it). Existing `repos_state.json` files are not migrated and are ignored. Pending prompts and running-command records live in memory and are lost on restart.
-- Each worker's OpenCode database is persisted under `$DATA_DIR/opencode/<repo>/opencode.db` and mounted at `/opencode/opencode.db` through `OPENCODE_DB`. It survives `/stop`, `/reload`, `/reloadall`, `/mount`, `/unmount`, and `/upgrade`; `/purge` removes it.
+- Each worker's OpenCode database is persisted under `$DATA_DIR/opencode/<repo>/opencode.db` and mounted at `/opencode/opencode.db` through `OPENCODE_DB`. It survives `/stop`, `/stopall`, `/mount`, `/unmount`, and `/upgrade`; `/purge` removes it.
 - The base container is privileged because it runs its own Docker daemon. The host Docker socket is not mounted into the base, worker, or shell containers.
-- Worker and shell containers are named `opencode_<repo>` and `opencode_shell_<repo>`. They are created on demand, removed by `/stop`, `/reload`, `/reloadall`, and `/purge`, and recreated on the next command that needs them.
+- Worker and shell containers are named `opencode_<repo>` and `opencode_shell_<repo>`. They are created on demand, removed by `/stop`, `/stopall`, and `/purge`, and recreated on the next command that needs them.
 - Worker containers receive provider credentials. Shell containers receive only Git/SSH configuration and no OpenCode or provider tokens.
 - Set `TELEGRAM_ALLOWED_USER_ID` to restrict access. Leaving it unset allows any Telegram user who finds the bot to use it.
 - `/upgrade` runs a system prune in the base's inner Docker daemon, so unrelated unused images there are removed as well.

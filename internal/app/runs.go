@@ -80,7 +80,7 @@ func (a *App) CmdCancel(ctx context.Context, update *telegram.Update, args []str
 	}
 	if err := RestartContainer(ctx, container); err != nil {
 		a.Logger.Printf("Failed to restart worker %s: %v", name, err)
-		_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Could not terminate the command in `%s`. Try `/reload %s`.", name, name))
+		_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Could not terminate the command in `%s`. Try `/stop %s` and retry.", name, name))
 		return replyErr
 	}
 	_, err = a.replyMarkdown(ctx, update, fmt.Sprintf("Forced the container for `%s` to restart to cancel the command.", name))
