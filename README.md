@@ -154,11 +154,12 @@ The worker and shell images are fixed:
 | Command | Description |
 | --- | --- |
 | `/create <name> <git-url>` | Clone a repository in the base container (or adopt an existing matching checkout) and make it active. Its worker and shell containers start on first use. |
+| `/union <name> <src[:dest]>...` | Create a union context that mounts existing repos or unions under `/workspace/<dest>` in its worker and shell, then make it active. Without `:dest`, the source name is used. |
 | `/restore <name>` | Recreate bot state for a checkout that already exists under `$REPOS_DIR` (using its `origin` remote) and make it active, without cloning or pulling. |
 | `/set <name>` | Select an existing repository as the chat's active context. |
 | `/info` | Show the active repository, worker and shell status, and model. |
 | `/list` | List configured repositories and mark the active one. |
-| `/mount <name>` | Mount another configured repository's checkout at `/opt/<name>` in the active repository's worker and shell. |
+| `/mount <name>` | Mount another configured repository's checkout at `/opt/<name>` in the active repository's or union's worker and shell. |
 | `/unmount <name>` | Remove a repository previously mounted with `/mount` from the active worker and shell. |
 | `/stop <name>` | Stop and remove the repository's worker and shell containers, keeping its bot state, OpenCode sessions, and checkout on disk. |
 | `/stopall` | Stop and remove the worker and shell containers of every repository, keeping their bot state, OpenCode sessions, and checkouts on disk. Containers start again on first use. |
@@ -167,8 +168,8 @@ The worker and shell images are fixed:
 | `/dl <path>` | Download a file or a compressed directory (up to 50 MB) from the active checkout in the shell container. |
 | `/ul <path>` | Upload an attached file to a destination in the active checkout through the shell container. |
 | `/sh <command>` | Run a cancellable shell command in the active repository's shell container. |
-| `/pull` | Pull the active repository with `--rebase`, aborting and reporting a conflict. |
-| `/push` | Push the active repository, rebasing onto upstream first when it has new commits. |
+| `/pull` | Pull the active repository with `--rebase`, aborting and reporting a conflict. In a union, pull every child repository in order and stop at the first failure. |
+| `/push` | Push the active repository, rebasing onto upstream first when it has new commits. In a union, push every child repository in order and stop at the first failure. |
 | `/ask <prompt>` | Run OpenCode in plan mode (read-only). |
 | `/code <prompt>` | Run OpenCode in build mode. |
 | `/think [n\|variant\|off]` | Show or set the model's reasoning variant. |
@@ -182,7 +183,9 @@ Plain text messages run plan mode. Text starting with `#` runs build mode with t
 
 Paths passed to `/dl`, `/ul`, and `/sh` are resolved relative to `/workspace` inside the active repository's shell container unless they start with `/`.
 
-`/mount <name>` exposes another configured repository's checkout inside the active repository's worker and shell at `/opt/<name>`, so OpenCode sessions and `/sh` can read and edit it. Mounts are stored per repository and survive `/stop`. Because Docker bind mounts are fixed at container creation, mounting or unmounting recreates both child containers; OpenCode sessions and git state are preserved.
+`/mount <name>` exposes another configured repository's checkout inside the active repository's or union's worker and shell at `/opt/<name>`, so OpenCode sessions and `/sh` can read and edit it. Mounts are stored per context and survive `/stop`. Because Docker bind mounts are fixed at container creation, mounting or unmounting recreates both child containers; OpenCode sessions and git state are preserved.
+
+`/union <name> <src[:dest]>...` creates a context that aggregates existing repositories or unions. Each child is mounted in the union's worker and shell under `/workspace/<dest>`; without `:dest` the source name is used. When a child is itself a union, its mounts are nested under the given destination, so `/union workspace shared:shared repo` places `shared`'s children at `/workspace/shared/*` and `repo` at `/workspace/repo`. `/mount` still works on a union and mounts extra checkouts at `/opt/<name>`. `/purge` removes a union's containers and state without touching its child repositories. Because a union has no checkout of its own, pushing and pulling a union runs over all of its child repositories in order and stops at the first failure.
 
 ### Plan mode and commits
 
@@ -253,10 +256,10 @@ Secrets and variables are supplied through GitHub Actions secrets/variables, not
 
 ## Data and security
 
-- Repository definitions, per-chat active contexts, command sets, and OpenCode session IDs are persisted in the SQLite database `$DATA_DIR/repos_state.db` (WAL mode; `-wal` and `-shm` sidecar files may appear alongside it). Existing `repos_state.json` files are not migrated and are ignored. Pending prompts and running-command records live in memory and are lost on restart.
+- Repository and union definitions, per-chat active contexts, command sets, and OpenCode session IDs are persisted in the SQLite database `$DATA_DIR/repos_state.db` (WAL mode; `-wal` and `-shm` sidecar files may appear alongside it). Existing `repos_state.json` files are not migrated and are ignored. Pending prompts and running-command records live in memory and are lost on restart.
 - Each worker's OpenCode database is persisted under `$DATA_DIR/opencode/<repo>/opencode.db` and mounted at `/opencode/opencode.db` through `OPENCODE_DB`. It survives `/stop`, `/stopall`, `/mount`, `/unmount`, and `/upgrade`; `/purge` removes it.
 - The base container is privileged because it runs its own Docker daemon. The host Docker socket is not mounted into the base, worker, or shell containers.
-- Worker and shell containers are named `opencode_<repo>` and `opencode_shell_<repo>`. They are created on demand, removed by `/stop`, `/stopall`, and `/purge`, and recreated on the next command that needs them.
+- Worker and shell containers are named `opencode_<repo>` and `opencode_shell_<repo>` (unions use their own name in the same pattern). They are created on demand, removed by `/stop`, `/stopall`, and `/purge`, and recreated on the next command that needs them.
 - Worker containers receive provider credentials. Shell containers receive only Git/SSH configuration and no OpenCode or provider tokens.
 - Set `TELEGRAM_ALLOWED_USER_ID` to restrict access. Leaving it unset allows any Telegram user who finds the bot to use it.
 - `/upgrade` runs a system prune in the base's inner Docker daemon, so unrelated unused images there are removed as well.

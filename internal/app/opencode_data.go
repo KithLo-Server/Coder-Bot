@@ -34,7 +34,10 @@ func (a *App) workerVolumes(name string) ([]docker.Volume, error) {
 	if err != nil {
 		return nil, err
 	}
-	volumes := a.repoVolumes(name)
+	volumes, err := a.repoVolumes(name)
+	if err != nil {
+		return nil, err
+	}
 	volumes = append(volumes, docker.Volume{
 		Source: dataPath,
 		Target: config.OpenCodeDataDir,

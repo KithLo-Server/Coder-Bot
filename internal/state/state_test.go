@@ -380,3 +380,101 @@ func TestOpenMigratesVersionOneSchema(t *testing.T) {
 		t.Fatalf("session = %q err=%v", got, err)
 	}
 }
+
+func TestUnionChildrenRoundTripAndNormalize(t *testing.T) {
+	store, _ := openStore(t)
+	if err := store.UpsertRepo("alpha", &Repo{URL: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo("beta", &Repo{URL: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	union := &Repo{Kind: KindUnion, Children: []Child{
+		{Source: "alpha", Dest: "alpha"},
+		{Source: "beta", Dest: "nested/beta"},
+	}}
+	if err := store.UpsertRepo("combo", union); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := store.Repo("combo")
+	if err != nil || !ok {
+		t.Fatalf("repo = %v err=%v", ok, err)
+	}
+	if got.Kind != KindUnion || !sameChildren(got.Children, union.Children) {
+		t.Fatalf("union = %+v", got)
+	}
+
+	dirty := &Repo{Kind: KindUnion, Children: []Child{
+		{Source: "alpha", Dest: "same"},
+		{Source: "beta", Dest: "same"},
+		{Source: "missing", Dest: "missing"},
+		{Source: "alpha", Dest: "../bad"},
+		{Source: "dirty", Dest: "self"},
+	}}
+	if err := store.UpsertRepo("dirty", dirty); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Normalize(catalog(t)); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ = store.Repo("dirty")
+	if len(got.Children) != 1 || got.Children[0].Source != "alpha" || got.Children[0].Dest != "same" {
+		t.Fatalf("normalized children = %+v", got.Children)
+	}
+}
+
+func TestNormalizeDropsUnionCycles(t *testing.T) {
+	store, _ := openStore(t)
+	if err := store.UpsertRepo("a", &Repo{Kind: KindUnion, Children: []Child{{Source: "b", Dest: "b"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo("b", &Repo{Kind: KindUnion, Children: []Child{{Source: "a", Dest: "a"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Normalize(catalog(t)); err != nil {
+		t.Fatal(err)
+	}
+	a, _, _ := store.Repo("a")
+	b, _, _ := store.Repo("b")
+	aToB := len(a.Children) == 1 && a.Children[0].Source == "b"
+	bToA := len(b.Children) == 1 && b.Children[0].Source == "a"
+	if aToB && bToA {
+		t.Fatalf("cycle kept: a=%+v b=%+v", a.Children, b.Children)
+	}
+}
+
+func TestOpenMigratesUnionSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	store, err := Open(path, catalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`ALTER TABLE repos DROP COLUMN kind`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`DROP TABLE repo_children`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = Open(path, catalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertRepo("combo", &Repo{Kind: KindUnion, Children: []Child{{Source: "combo2", Dest: "x"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo("combo2", &Repo{URL: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := store.Repo("combo")
+	if got.Kind != KindUnion || len(got.Children) != 1 {
+		t.Fatalf("union after migration = %+v", got)
+	}
+}

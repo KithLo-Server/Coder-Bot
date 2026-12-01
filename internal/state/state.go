@@ -5,16 +5,31 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
+	"strings"
 
 	"opencodebot/internal/config"
 
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
-// Repo is one configured repository.
+const (
+	// KindRepo is a normal repository with its own checkout.
+	KindRepo = "repo"
+	// KindUnion aggregates the checkouts of other repos and unions.
+	KindUnion = "union"
+)
+
+// Child is one entry of a union, mounting a repo or union at Dest.
+type Child struct {
+	Source string
+	Dest   string
+}
+
+// Repo is one configured repository or union.
 type Repo struct {
 	URL              string
 	ContainerID      string
@@ -22,7 +37,9 @@ type Repo struct {
 	Model            string
 	Variant          *string
 	VariantSet       bool
+	Kind             string
 	Mounts           []string
+	Children         []Child
 	Extra            map[string]json.RawMessage
 }
 
@@ -84,7 +101,15 @@ func (s *Store) initSchema() error {
 			model TEXT NOT NULL DEFAULT '',
 			variant TEXT,
 			variant_set INTEGER NOT NULL DEFAULT 0,
+			kind TEXT NOT NULL DEFAULT 'repo',
 			extra TEXT NOT NULL DEFAULT '{}'
+		)`,
+		`CREATE TABLE IF NOT EXISTS repo_children (
+			parent_name TEXT NOT NULL REFERENCES repos(name) ON DELETE CASCADE,
+			position INTEGER NOT NULL,
+			source TEXT NOT NULL,
+			dest TEXT NOT NULL,
+			PRIMARY KEY (parent_name, position)
 		)`,
 		`CREATE TABLE IF NOT EXISTS repo_mounts (
 			repo_name TEXT NOT NULL REFERENCES repos(name) ON DELETE CASCADE,
@@ -123,6 +148,9 @@ func (s *Store) initSchema() error {
 			return err
 		}
 	}
+	if err := ensureColumn(tx, "repos", "kind", "TEXT NOT NULL DEFAULT 'repo'"); err != nil {
+		return err
+	}
 
 	var version int
 	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -141,50 +169,193 @@ func (s *Store) initSchema() error {
 	return tx.Commit()
 }
 
-// Normalize validates stored model selections, mounts and active contexts.
-// It does not keep any state in memory after it returns.
+// Normalize validates stored model selections, mounts, union children and
+// active contexts. It does not keep any state in memory after it returns.
 func (s *Store) Normalize(catalog *config.Catalog) error {
 	keys, err := s.RepoKeys()
 	if err != nil {
 		return err
 	}
 	names := make(map[string]bool, len(keys))
+	repos := make(map[string]*Repo, len(keys))
 	for _, name := range keys {
 		names[name] = true
-	}
-	for _, name := range keys {
 		repo, ok, err := s.Repo(name)
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if ok {
+			repos[name] = repo
+		}
+	}
+	changed := make(map[string]bool)
+	for _, name := range keys {
+		repo := repos[name]
+		if repo == nil {
 			continue
 		}
-		changed := false
 		if catalog != nil {
 			model, variant, variantSet := repo.Model, repo.Variant, repo.VariantSet
 			normalizeModelSelection(repo, catalog)
 			if repo.Model != model || !sameVariant(repo.Variant, variant) || repo.VariantSet != variantSet {
-				changed = true
+				changed[name] = true
 			}
 		}
 		mounts := normalizeMounts(name, repo.Mounts, names)
 		if !sameStrings(repo.Mounts, mounts) {
 			repo.Mounts = mounts
-			changed = true
+			changed[name] = true
+		}
+		if repo.Kind == KindUnion {
+			children := normalizeChildren(name, repo.Children, names)
+			if !sameChildren(repo.Children, children) {
+				repo.Children = children
+				changed[name] = true
+			}
+		} else if repo.Kind != KindRepo || len(repo.Children) > 0 {
+			repo.Kind = KindRepo
+			repo.Children = nil
+			changed[name] = true
 		}
 		if _, ok := repo.Extra["commands"]; ok {
 			delete(repo.Extra, "commands")
-			changed = true
+			changed[name] = true
 		}
-		if changed {
-			if err := s.UpsertRepo(name, repo); err != nil {
-				return err
-			}
+	}
+	for name := range pruneUnionCycles(repos) {
+		changed[name] = true
+	}
+	for _, name := range keys {
+		if !changed[name] {
+			continue
+		}
+		if err := s.UpsertRepo(name, repos[name]); err != nil {
+			return err
 		}
 	}
 	_, err = s.db.Exec(`DELETE FROM active_context WHERE repo_name NOT IN (SELECT name FROM repos)`)
 	return err
+}
+
+func ensureColumn(tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return err
+	}
+	exists := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, dataType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == column {
+			exists = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if exists {
+		return nil
+	}
+	_, err = tx.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
+	return err
+}
+
+func sameChildren(a, b []Child) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for index := range a {
+		if a[index] != b[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeChildren(name string, children []Child, repos map[string]bool) []Child {
+	if children == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	result := make([]Child, 0, len(children))
+	for _, child := range children {
+		source := strings.TrimSpace(child.Source)
+		if source == name || !repos[source] {
+			continue
+		}
+		dest, ok := CleanChildDest(child.Dest)
+		if !ok || seen[dest] {
+			continue
+		}
+		seen[dest] = true
+		result = append(result, Child{Source: source, Dest: dest})
+	}
+	return result
+}
+
+// CleanChildDest validates and normalizes a union child destination.
+func CleanChildDest(dest string) (string, bool) {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(dest, "\\", "/"))
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	normalized := path.Clean(cleaned)
+	if normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") {
+		return "", false
+	}
+	return normalized, true
+}
+
+func pruneUnionCycles(repos map[string]*Repo) map[string]bool {
+	changed := make(map[string]bool)
+	for {
+		removed := false
+		for name, repo := range repos {
+			if repo == nil || repo.Kind != KindUnion || len(repo.Children) == 0 {
+				continue
+			}
+			kept := repo.Children[:0]
+			for _, child := range repo.Children {
+				if unionReachable(repos, child.Source, name, map[string]bool{}) {
+					removed = true
+					changed[name] = true
+					continue
+				}
+				kept = append(kept, child)
+			}
+			repo.Children = kept
+		}
+		if !removed {
+			return changed
+		}
+	}
+}
+
+func unionReachable(repos map[string]*Repo, from, target string, seen map[string]bool) bool {
+	if from == target {
+		return true
+	}
+	if seen[from] {
+		return false
+	}
+	seen[from] = true
+	repo := repos[from]
+	if repo == nil || repo.Kind != KindUnion {
+		return false
+	}
+	for _, child := range repo.Children {
+		if unionReachable(repos, child.Source, target, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameVariant(a, b *string) bool {
@@ -251,9 +422,9 @@ func (s *Store) Repo(name string) (*Repo, bool, error) {
 	var variant sql.NullString
 	var variantSet int
 	var extra string
-	err := s.db.QueryRow(`SELECT url, container_id, shell_container_id, model, variant, variant_set, extra
+	err := s.db.QueryRow(`SELECT url, container_id, shell_container_id, model, variant, variant_set, kind, extra
 		FROM repos WHERE name = ?`, name).
-		Scan(&repo.URL, &repo.ContainerID, &repo.ShellContainerID, &repo.Model, &variant, &variantSet, &extra)
+		Scan(&repo.URL, &repo.ContainerID, &repo.ShellContainerID, &repo.Model, &variant, &variantSet, &repo.Kind, &extra)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, false, nil
@@ -276,7 +447,29 @@ func (s *Store) Repo(name string) (*Repo, bool, error) {
 		return nil, false, err
 	}
 	repo.Mounts = mounts
+	children, err := s.repoChildren(name)
+	if err != nil {
+		return nil, false, err
+	}
+	repo.Children = children
 	return repo, true, nil
+}
+
+func (s *Store) repoChildren(name string) ([]Child, error) {
+	rows, err := s.db.Query(`SELECT source, dest FROM repo_children WHERE parent_name = ? ORDER BY position`, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var children []Child
+	for rows.Next() {
+		var child Child
+		if err := rows.Scan(&child.Source, &child.Dest); err != nil {
+			return nil, err
+		}
+		children = append(children, child)
+	}
+	return children, rows.Err()
 }
 
 func (s *Store) repoMounts(name string) ([]string, error) {
@@ -347,9 +540,13 @@ func (s *Store) UpsertRepo(name string, repo *Repo) error {
 	if repo.VariantSet {
 		variantSet = 1
 	}
+	kind := repo.Kind
+	if kind == "" {
+		kind = KindRepo
+	}
 	if _, err := tx.Exec(`INSERT INTO repos
-		(name, url, container_id, shell_container_id, model, variant, variant_set, extra)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		(name, url, container_id, shell_container_id, model, variant, variant_set, kind, extra)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			url = excluded.url,
 			container_id = excluded.container_id,
@@ -357,8 +554,9 @@ func (s *Store) UpsertRepo(name string, repo *Repo) error {
 			model = excluded.model,
 			variant = excluded.variant,
 			variant_set = excluded.variant_set,
+			kind = excluded.kind,
 			extra = excluded.extra`,
-		name, repo.URL, repo.ContainerID, repo.ShellContainerID, repo.Model, variant, variantSet, extra); err != nil {
+		name, repo.URL, repo.ContainerID, repo.ShellContainerID, repo.Model, variant, variantSet, kind, extra); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM repo_mounts WHERE repo_name = ?`, name); err != nil {
@@ -367,6 +565,15 @@ func (s *Store) UpsertRepo(name string, repo *Repo) error {
 	for position, mount := range repo.Mounts {
 		if _, err := tx.Exec(`INSERT INTO repo_mounts (repo_name, position, mount) VALUES (?, ?, ?)`,
 			name, position, mount); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM repo_children WHERE parent_name = ?`, name); err != nil {
+		return err
+	}
+	for position, child := range repo.Children {
+		if _, err := tx.Exec(`INSERT INTO repo_children (parent_name, position, source, dest) VALUES (?, ?, ?, ?)`,
+			name, position, child.Source, child.Dest); err != nil {
 			return err
 		}
 	}

@@ -118,11 +118,39 @@ func (a *App) removeRepoFromMounts(name string) error {
 	return nil
 }
 
+func (a *App) removeRepoFromChildren(name string) error {
+	for _, repoName := range a.RepoKeys() {
+		repo, ok := a.Repo(repoName)
+		if !ok || len(repo.Children) == 0 {
+			continue
+		}
+		changed := false
+		var children []state.Child
+		for _, child := range repo.Children {
+			if child.Source == name {
+				changed = true
+				continue
+			}
+			children = append(children, child)
+		}
+		if changed {
+			repo.Children = children
+			if err := a.SetRepo(repoName, repo); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (a *App) forgetRepo(ctx context.Context, name string) error {
 	if err := a.resetRepoSessions(ctx, name); err != nil {
 		return err
 	}
 	if err := a.removeRepoFromMounts(name); err != nil {
+		return err
+	}
+	if err := a.removeRepoFromChildren(name); err != nil {
 		return err
 	}
 	if err := a.DeleteRepo(name); err != nil {
@@ -131,7 +159,7 @@ func (a *App) forgetRepo(ctx context.Context, name string) error {
 	return a.removeOpencodeData(name)
 }
 
-func (a *App) repoVolumes(name string) []docker.Volume {
+func (a *App) repoVolumes(name string) ([]docker.Volume, error) {
 	volumes := []docker.Volume{
 		{
 			Source: a.repoBasePath(name),
@@ -146,7 +174,20 @@ func (a *App) repoVolumes(name string) []docker.Volume {
 	}
 	repo, hasRepo := a.Repo(name)
 	if !hasRepo {
-		return volumes
+		return volumes, nil
+	}
+	if repo.Kind == state.KindUnion {
+		children, err := a.ResolveUnionChildren(name)
+		if err != nil {
+			return nil, err
+		}
+		for _, child := range children {
+			volumes = append(volumes, docker.Volume{
+				Source: a.repoBasePath(child.Source),
+				Target: path.Join(config.WorkspaceDir, child.Dest),
+				Mode:   "rw",
+			})
+		}
 	}
 	for _, mount := range repo.Mounts {
 		volumes = append(volumes, docker.Volume{
@@ -155,7 +196,7 @@ func (a *App) repoVolumes(name string) []docker.Volume {
 			Mode:   "rw",
 		})
 	}
-	return volumes
+	return volumes, nil
 }
 
 func (a *App) createWorkerContainer(ctx context.Context, name string) (docker.Container, error) {
@@ -176,11 +217,15 @@ func (a *App) createWorkerContainer(ctx context.Context, name string) (docker.Co
 }
 
 func (a *App) createShellContainer(ctx context.Context, name string) (docker.Container, error) {
+	volumes, err := a.repoVolumes(name)
+	if err != nil {
+		return nil, err
+	}
 	return a.Docker.RunContainer(ctx, docker.RunOptions{
 		Image:         config.ShellImage,
 		Name:          shellContainerName(name),
 		Environment:   a.ShellEnvironment(),
-		Volumes:       a.repoVolumes(name),
+		Volumes:       volumes,
 		WorkingDir:    config.WorkspaceDir,
 		RestartPolicy: "unless-stopped",
 	})
@@ -389,6 +434,84 @@ func (a *App) CmdCreate(ctx context.Context, update *telegram.Update, args []str
 	return nil
 }
 
+// CmdUnion implements /union.
+func (a *App) CmdUnion(ctx context.Context, update *telegram.Update, args []string) error {
+	if !a.Authorized(update) {
+		return nil
+	}
+	if len(args) < 2 {
+		_, err := a.replyMarkdown(ctx, update, "Usage: `/union {name} {src[:dest]}...`")
+		return err
+	}
+	name := strings.TrimSpace(args[0])
+	if _, ok := a.safeWorkspacePath(name); !ok {
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Invalid union name `%s`.", name))
+		return err
+	}
+	if a.RepoExists(name) {
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repository `%s` already exists.", name))
+		return err
+	}
+
+	children := make([]state.Child, 0, len(args)-1)
+	seenDests := make(map[string]bool)
+	for _, raw := range args[1:] {
+		child, err := ParseMountSpec(raw)
+		if err != nil {
+			_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Invalid child `%s`: `%v`", raw, err))
+			return replyErr
+		}
+		if child.Source == name {
+			_, err := a.replyMarkdown(ctx, update, "A union cannot reference itself.")
+			return err
+		}
+		if !a.RepoExists(child.Source) {
+			_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repo or union `%s` not found. Use `/list` to see available contexts.", child.Source))
+			return err
+		}
+		if seenDests[child.Dest] {
+			_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Destination `%s` is used more than once.", child.Dest))
+			return err
+		}
+		seenDests[child.Dest] = true
+		children = append(children, child)
+	}
+
+	repo := &state.Repo{Kind: state.KindUnion, Children: children}
+	a.applyDefaultModelSelection(repo)
+	if err := a.SetRepo(name, repo); err != nil {
+		return err
+	}
+	if _, err := a.ResolveUnionChildren(name); err != nil {
+		if deleteErr := a.DeleteRepo(name); deleteErr != nil {
+			a.Logger.Printf("Failed to roll back union %s: %v", name, deleteErr)
+		}
+		_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Could not create union `%s`: `%v`", name, err))
+		return replyErr
+	}
+	if err := EnsureContainerDirectory(ctx, a.BaseContainer(), a.repoBasePath(name)); err != nil {
+		if deleteErr := a.DeleteRepo(name); deleteErr != nil {
+			a.Logger.Printf("Failed to roll back union %s: %v", name, deleteErr)
+		}
+		_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Could not prepare union `%s`: `%v`", name, err))
+		return replyErr
+	}
+
+	chatID, _ := messageTarget(update)
+	a.RemovePendingPlanButton(ctx, chatID)
+	if err := a.SetActiveContext(chatID, name); err != nil {
+		return err
+	}
+	resolved, _ := a.ResolveUnionChildren(name)
+	message := fmt.Sprintf("Union `%s` created and set as active context with %d repository mount(s).\n", name, len(resolved))
+	for _, child := range resolved {
+		message += fmt.Sprintf("• `%s` → `/workspace/%s`\n", child.Source, child.Dest)
+	}
+	message += fmt.Sprintf("Model configured: `%s`", a.ModelForRepo(name))
+	_, err := a.replyMarkdown(ctx, update, message)
+	return err
+}
+
 // CmdRestore implements /restore.
 func (a *App) CmdRestore(ctx context.Context, update *telegram.Update, args []string) error {
 	if !a.Authorized(update) {
@@ -514,8 +637,24 @@ func (a *App) CmdInfo(ctx context.Context, update *telegram.Update, args []strin
 	if variant := a.VariantForRepo(name); variant != nil {
 		variantLine = fmt.Sprintf("\n**Variant:** `%s`", *variant)
 	}
-	message := fmt.Sprintf("**Active Context:** `%s`\n**Remote URL:** %s\n**Worker Status:** `%s`\n**Shell Status:** `%s`\n**Model:** %s (`%s`)%s",
-		name, repo.URL, workerStatus, shellStatus, label, modelID, variantLine)
+	contextLine := fmt.Sprintf("**Active Context:** `%s`\n", name)
+	if repo.Kind == state.KindUnion {
+		contextLine += "**Kind:** union\n"
+		if resolved, err := a.ResolveUnionChildren(name); err == nil {
+			if len(resolved) == 0 {
+				contextLine += "**Children:** none\n"
+			} else {
+				contextLine += "**Children:**\n"
+				for _, child := range resolved {
+					contextLine += fmt.Sprintf("• `%s` → `/workspace/%s`\n", child.Source, child.Dest)
+				}
+			}
+		}
+	} else {
+		contextLine += fmt.Sprintf("**Remote URL:** %s\n", repo.URL)
+	}
+	message := fmt.Sprintf("%s**Worker Status:** `%s`\n**Shell Status:** `%s`\n**Model:** %s (`%s`)%s",
+		contextLine, workerStatus, shellStatus, label, modelID, variantLine)
 	_, err := a.replyMarkdown(ctx, update, message)
 	return err
 }
@@ -558,7 +697,11 @@ func (a *App) CmdList(ctx context.Context, update *telegram.Update, args []strin
 		if name == current {
 			prefix = "👉 "
 		}
-		lines = append(lines, fmt.Sprintf("%s`%s`: %s", prefix, name, repo.URL))
+		description := repo.URL
+		if repo.Kind == state.KindUnion {
+			description = fmt.Sprintf("union of %d child context(s)", len(repo.Children))
+		}
+		lines = append(lines, fmt.Sprintf("%s`%s`: %s", prefix, name, description))
 	}
 	_, err := a.replyMarkdown(ctx, update, strings.Join(lines, "\n"))
 	return err
@@ -845,28 +988,31 @@ func (a *App) CmdPurge(ctx context.Context, update *telegram.Update, args []stri
 	}
 	defer release()
 	repo, hadRepo := a.Repo(name)
+	isUnion := hadRepo && repo.Kind == state.KindUnion
 	baseContainer := a.BaseContainer()
 	workspace, _ := InspectWorkspace(lockCtx, baseContainer, workspacePath)
 	if workspace == "missing" && !hadRepo {
 		a.editStatus(lockCtx, status, fmt.Sprintf("No checkout named `%s` exists to purge.", name))
 		return nil
 	}
-	if workspace == "non-git" || workspace == "git-locked" {
-		reason := "it is not a git repository"
-		if workspace == "git-locked" {
-			reason = "it has a stale `index.lock`"
-		}
-		a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to purge `%s`: %s, so unpushed changes cannot be verified.", name, reason))
-		return nil
-	}
-	if workspace == "not-dir" {
-		a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to purge `%s`: `%s` exists and is not a directory.", name, workspacePath))
-		return nil
-	}
-	if workspace == "git" {
-		if reason := a.unpushedChanges(lockCtx, baseContainer, workspacePath); reason != "" {
-			a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to purge `%s`: %s.", name, reason))
+	if !isUnion {
+		if workspace == "non-git" || workspace == "git-locked" {
+			reason := "it is not a git repository"
+			if workspace == "git-locked" {
+				reason = "it has a stale `index.lock`"
+			}
+			a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to purge `%s`: %s, so unpushed changes cannot be verified.", name, reason))
 			return nil
+		}
+		if workspace == "not-dir" {
+			a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to purge `%s`: `%s` exists and is not a directory.", name, workspacePath))
+			return nil
+		}
+		if workspace == "git" {
+			if reason := a.unpushedChanges(lockCtx, baseContainer, workspacePath); reason != "" {
+				a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to purge `%s`: %s.", name, reason))
+				return nil
+			}
 		}
 	}
 	if hadRepo {
@@ -888,6 +1034,8 @@ func (a *App) CmdPurge(ctx context.Context, update *telegram.Update, args []stri
 		return nil
 	}
 	switch {
+	case isUnion:
+		a.editStatus(lockCtx, status, fmt.Sprintf("Union `%s` was removed; its child repositories were left untouched.", name))
 	case !hadRepo:
 		a.editStatus(lockCtx, status, fmt.Sprintf("Checkout `%s` was purged from disk.", name))
 	case workspace == "missing":
