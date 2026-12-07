@@ -161,19 +161,20 @@ func (a *App) forgetRepo(ctx context.Context, name string) error {
 }
 
 func (a *App) repoVolumes(name string) ([]docker.Volume, error) {
-	volumes := []docker.Volume{
-		{
+	repo, hasRepo := a.Repo(name)
+	var volumes []docker.Volume
+	if !hasRepo || repo.Kind != state.KindUnion {
+		volumes = append(volumes, docker.Volume{
 			Source: a.repoBasePath(name),
 			Target: config.WorkspaceDir,
 			Mode:   "rw",
-		},
-		{
-			Source: a.Cfg.UploadsDir,
-			Target: a.Cfg.UploadsDir,
-			Mode:   "ro",
-		},
+		})
 	}
-	repo, hasRepo := a.Repo(name)
+	volumes = append(volumes, docker.Volume{
+		Source: a.Cfg.UploadsDir,
+		Target: a.Cfg.UploadsDir,
+		Mode:   "ro",
+	})
 	if !hasRepo {
 		return volumes, nil
 	}
@@ -488,13 +489,6 @@ func (a *App) CmdUnion(ctx context.Context, update *telegram.Update, args []stri
 			a.Logger.Printf("Failed to roll back union %s: %v", name, deleteErr)
 		}
 		_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Could not create union `%s`: `%v`", name, err))
-		return replyErr
-	}
-	if err := EnsureContainerDirectory(ctx, a.BaseContainer(), a.repoBasePath(name)); err != nil {
-		if deleteErr := a.DeleteRepo(name); deleteErr != nil {
-			a.Logger.Printf("Failed to roll back union %s: %v", name, deleteErr)
-		}
-		_, replyErr := a.replyMarkdown(ctx, update, fmt.Sprintf("Could not prepare union `%s`: `%v`", name, err))
 		return replyErr
 	}
 

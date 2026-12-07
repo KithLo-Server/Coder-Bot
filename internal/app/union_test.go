@@ -17,6 +17,10 @@ func hasVolume(volumes []docker.Volume, source, target string) bool {
 	return false
 }
 
+func hasOwnWorkspaceVolume(volumes []docker.Volume, name string) bool {
+	return hasVolume(volumes, "/repos/"+name, "/workspace")
+}
+
 func TestUnionCreatesContextWithWorkspaceMounts(t *testing.T) {
 	env := newTestEnv(t)
 	env.addRepo("alpha")
@@ -40,6 +44,9 @@ func TestUnionCreatesContextWithWorkspaceMounts(t *testing.T) {
 		t.Fatalf("shell = %v err=%v", shell, err)
 	}
 	volumes := env.docker.runCalls[len(env.docker.runCalls)-1].Volumes
+	if hasOwnWorkspaceVolume(volumes, "combo") {
+		t.Fatalf("union should not mount its own directory at /workspace: %+v", volumes)
+	}
 	if !hasVolume(volumes, "/repos/alpha", "/workspace/alpha") {
 		t.Fatalf("missing alpha mount: %+v", volumes)
 	}
@@ -56,6 +63,9 @@ func TestUnionCreatesContextWithWorkspaceMounts(t *testing.T) {
 		t.Fatalf("mounts = %+v", repo.Mounts)
 	}
 	merged := env.docker.runCalls[len(env.docker.runCalls)-1].Volumes
+	if hasOwnWorkspaceVolume(merged, "combo") {
+		t.Fatalf("union should not mount its own directory at /workspace: %+v", merged)
+	}
 	if !hasVolume(merged, "/repos/gamma", "/opt/gamma") {
 		t.Fatalf("missing /opt mount: %+v", merged)
 	}
@@ -98,6 +108,9 @@ func TestUnionNestedDestinations(t *testing.T) {
 		t.Fatal(err)
 	}
 	volumes := env.docker.runCalls[len(env.docker.runCalls)-1].Volumes
+	if hasOwnWorkspaceVolume(volumes, "outer") || hasOwnWorkspaceVolume(volumes, "inner") {
+		t.Fatalf("union should not mount its own directory at /workspace: %+v", volumes)
+	}
 	if !hasVolume(volumes, "/repos/alpha", "/workspace/bee/a") || !hasVolume(volumes, "/repos/beta", "/workspace/bee/b") {
 		t.Fatalf("nested mounts = %+v", volumes)
 	}
