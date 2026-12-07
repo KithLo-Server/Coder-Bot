@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -510,6 +511,228 @@ func (a *App) CmdUnion(ctx context.Context, update *telegram.Update, args []stri
 	message += fmt.Sprintf("Model configured: `%s`", a.ModelForRepo(name))
 	_, err := a.replyMarkdown(ctx, update, message)
 	return err
+}
+
+func moveContainerPath(ctx context.Context, container docker.Container, from, to string) error {
+	result, err := container.Exec(ctx, docker.ExecOptions{
+		Cmd:     []string{"/bin/bash", "-c", "mv -- " + shellQuote(from) + " " + shellQuote(to)},
+		Workdir: "/",
+	})
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		output := strings.TrimSpace(string(result.Output))
+		if output == "" {
+			output = "unknown error"
+		}
+		return fmt.Errorf("%s", output)
+	}
+	return nil
+}
+
+func (a *App) invalidateContextContainers(ctx context.Context, name string) {
+	repo, ok := a.Repo(name)
+	if !ok {
+		return
+	}
+	a.removeRepoContainers(ctx, name, repo)
+	if err := a.Store.UpdateRepoContainerIDs(name, "", ""); err != nil {
+		a.Logger.Printf("Failed to clear container ids for %s: %v", name, err)
+	}
+	a.clearRepoPendingPlans(ctx, name)
+}
+
+func (a *App) contextsDependingOn(name string) []string {
+	seen := make(map[string]bool)
+	var result []string
+	add := func(contextName string) {
+		if contextName == name || seen[contextName] {
+			return
+		}
+		seen[contextName] = true
+		result = append(result, contextName)
+	}
+	for _, contextName := range a.RepoKeys() {
+		repo, ok := a.Repo(contextName)
+		if !ok {
+			continue
+		}
+		for _, mount := range repo.Mounts {
+			if mount == name {
+				add(contextName)
+				break
+			}
+		}
+		if repo.Kind != state.KindUnion {
+			continue
+		}
+		children, err := a.DescendantRepos(contextName)
+		if err != nil {
+			a.Logger.Printf("Failed to resolve dependencies of %s: %v", contextName, err)
+			continue
+		}
+		for _, child := range children {
+			if child == name {
+				add(contextName)
+				break
+			}
+		}
+	}
+	return result
+}
+
+// CmdRename implements /rename.
+func (a *App) CmdRename(ctx context.Context, update *telegram.Update, args []string) error {
+	if !a.Authorized(update) {
+		return nil
+	}
+	if len(args) < 2 {
+		_, err := a.replyMarkdown(ctx, update, "Usage: `/rename {old} {new}`")
+		return err
+	}
+	oldName := strings.TrimSpace(args[0])
+	newName := strings.TrimSpace(args[1])
+	if _, ok := a.safeWorkspacePath(oldName); !ok {
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Invalid context name `%s`.", oldName))
+		return err
+	}
+	if _, ok := a.safeWorkspacePath(newName); !ok {
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Invalid context name `%s`.", newName))
+		return err
+	}
+	chatID, _ := messageTarget(update)
+	if !a.RepoExists(oldName) {
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repo or union `%s` not found.", oldName))
+		return err
+	}
+	if oldName == newName {
+		if err := a.SetActiveContext(chatID, newName); err != nil {
+			return err
+		}
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("`%s` is already named `%s` and is now the active context.", oldName, newName))
+		return err
+	}
+	if a.RepoExists(newName) {
+		_, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Repo or union `%s` already exists.", newName))
+		return err
+	}
+
+	status, err := a.replyMarkdown(ctx, update, fmt.Sprintf("Renaming `%s` to `%s`...", oldName, newName))
+	if err != nil {
+		return err
+	}
+	lockCtx, release, err := a.Locks.Acquire(ctx, oldName)
+	if err != nil {
+		return err
+	}
+	releaseHeld := release
+	defer func() {
+		if releaseHeld != nil {
+			releaseHeld()
+		}
+	}()
+	if !a.RepoExists(oldName) {
+		a.editStatus(lockCtx, status, fmt.Sprintf("Repo or union `%s` not found.", oldName))
+		return nil
+	}
+	if a.RepoExists(newName) {
+		a.editStatus(lockCtx, status, fmt.Sprintf("Repo or union `%s` already exists.", newName))
+		return nil
+	}
+
+	baseContainer := a.BaseContainer()
+	oldWorkspacePath := a.repoBasePath(oldName)
+	newWorkspacePath := a.repoBasePath(newName)
+	workspaceNew, err := InspectWorkspace(lockCtx, baseContainer, newWorkspacePath)
+	if err != nil {
+		a.editStatus(lockCtx, status, fmt.Sprintf("Could not inspect `%s`: `%v`", newWorkspacePath, err))
+		return nil
+	}
+	if workspaceNew != "missing" {
+		a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to rename `%s`: `%s` already exists.", oldName, newWorkspacePath))
+		return nil
+	}
+	oldData := a.opencodeDataPath(oldName)
+	newData := a.opencodeDataPath(newName)
+	if _, err := os.Stat(newData); err == nil {
+		a.editStatus(lockCtx, status, fmt.Sprintf("Refusing to rename `%s`: `%s` already exists.", oldName, newData))
+		return nil
+	} else if !os.IsNotExist(err) {
+		a.editStatus(lockCtx, status, fmt.Sprintf("Could not inspect `%s`: `%v`", newData, err))
+		return nil
+	}
+
+	repo, _ := a.Repo(oldName)
+	a.removeRepoContainers(lockCtx, oldName, repo)
+
+	workspaceOld, _ := InspectWorkspace(lockCtx, baseContainer, oldWorkspacePath)
+	workspaceMoved := false
+	if workspaceOld != "missing" {
+		if err := moveContainerPath(lockCtx, baseContainer, oldWorkspacePath, newWorkspacePath); err != nil {
+			a.editStatus(lockCtx, status, fmt.Sprintf("Could not move `%s` to `%s`: `%v`", oldWorkspacePath, newWorkspacePath, err))
+			return nil
+		}
+		workspaceMoved = true
+	}
+	dataMoved := false
+	if _, err := os.Stat(oldData); err == nil {
+		if err := os.Rename(oldData, newData); err != nil {
+			if workspaceMoved {
+				_ = moveContainerPath(lockCtx, baseContainer, newWorkspacePath, oldWorkspacePath)
+			}
+			a.editStatus(lockCtx, status, fmt.Sprintf("Could not move `%s` to `%s`: `%v`", oldData, newData, err))
+			return nil
+		}
+		dataMoved = true
+	} else if !os.IsNotExist(err) {
+		if workspaceMoved {
+			_ = moveContainerPath(lockCtx, baseContainer, newWorkspacePath, oldWorkspacePath)
+		}
+		a.editStatus(lockCtx, status, fmt.Sprintf("Could not inspect `%s`: `%v`", oldData, err))
+		return nil
+	}
+
+	if err := a.Store.RenameRepo(oldName, newName); err != nil {
+		if dataMoved {
+			_ = os.Rename(newData, oldData)
+		}
+		if workspaceMoved {
+			_ = moveContainerPath(lockCtx, baseContainer, newWorkspacePath, oldWorkspacePath)
+		}
+		a.editStatus(lockCtx, status, fmt.Sprintf("Could not rename `%s`: `%v`", oldName, err))
+		return nil
+	}
+	if err := a.Store.UpdateRepoContainerIDs(newName, "", ""); err != nil {
+		a.Logger.Printf("Failed to clear container ids for %s: %v", newName, err)
+	}
+
+	dependents := a.contextsDependingOn(newName)
+	releaseHeld()
+	releaseHeld = nil
+	for _, dependent := range dependents {
+		depCtx, depRelease, err := a.Locks.Acquire(ctx, dependent)
+		if err != nil {
+			a.Logger.Printf("Failed to lock %s after renaming %s: %v", dependent, oldName, err)
+			continue
+		}
+		a.invalidateContextContainers(depCtx, dependent)
+		depRelease()
+	}
+
+	a.clearRepoPendingPlans(ctx, newName)
+	if a.ActiveName(chatID) != newName {
+		a.RemovePendingPlanButton(ctx, chatID)
+	}
+	if err := a.SetActiveContext(chatID, newName); err != nil {
+		return err
+	}
+	message := fmt.Sprintf("Renamed `%s` to `%s` and set it as the active context.\nContainers will start on next use.", oldName, newName)
+	if len(dependents) > 0 {
+		message += fmt.Sprintf("\nRefreshed %d dependent context(s): %s", len(dependents), quoteList(dependents))
+	}
+	a.editStatus(ctx, status, message)
+	return nil
 }
 
 // CmdRestore implements /restore.

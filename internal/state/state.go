@@ -580,6 +580,61 @@ func (s *Store) UpsertRepo(name string, repo *Repo) error {
 	return tx.Commit()
 }
 
+// RenameRepo renames a repository or union and rewrites every reference to it.
+func (s *Store) RenameRepo(oldName, newName string) error {
+	if oldName == newName {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	err = tx.QueryRow(`SELECT 1 FROM repos WHERE name = ?`, newName).Scan(&exists)
+	switch {
+	case err == nil:
+		return fmt.Errorf("repository %q already exists", newName)
+	case err != sql.ErrNoRows:
+		return err
+	}
+	result, err := tx.Exec(`INSERT INTO repos
+		(name, url, container_id, shell_container_id, model, variant, variant_set, kind, extra)
+		SELECT ?, url, container_id, shell_container_id, model, variant, variant_set, kind, extra
+		FROM repos WHERE name = ?`, newName, oldName)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf("repository %q not found", oldName)
+	}
+	statements := []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE repo_mounts SET repo_name = ? WHERE repo_name = ?`, []any{newName, oldName}},
+		{`UPDATE repo_children SET parent_name = ? WHERE parent_name = ?`, []any{newName, oldName}},
+		{`UPDATE active_context SET repo_name = ? WHERE repo_name = ?`, []any{newName, oldName}},
+		{`UPDATE sessions SET repo_name = ? WHERE repo_name = ?`, []any{newName, oldName}},
+		{`UPDATE repo_mounts SET mount = ? WHERE mount = ?`, []any{newName, oldName}},
+		{`UPDATE repo_children SET source = ? WHERE source = ?`, []any{newName, oldName}},
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement.query, statement.args...); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM repos WHERE name = ?`, oldName); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func encodeExtra(extra map[string]json.RawMessage) (string, error) {
 	if len(extra) == 0 {
 		return "{}", nil

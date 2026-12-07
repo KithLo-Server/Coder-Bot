@@ -478,3 +478,57 @@ func TestOpenMigratesUnionSchema(t *testing.T) {
 		t.Fatalf("union after migration = %+v", got)
 	}
 }
+
+func TestRenameRepoUpdatesReferences(t *testing.T) {
+	store, _ := openStore(t)
+	if err := store.UpsertRepo("a", &Repo{URL: "u-a", Model: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo("b", &Repo{URL: "u-b", Mounts: []string{"a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertRepo("u", &Repo{Kind: KindUnion, Children: []Child{{Source: "a", Dest: "a"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetActiveContext(1, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSession(1, "a", "s1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.RenameRepo("a", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := store.Repo("a"); ok {
+		t.Fatal("old repo still exists")
+	}
+	renamed, ok, err := store.Repo("renamed")
+	if err != nil || !ok {
+		t.Fatalf("renamed = %v err=%v", ok, err)
+	}
+	if renamed.URL != "u-a" || renamed.Model != "m1" {
+		t.Fatalf("renamed = %+v", renamed)
+	}
+	b, _, _ := store.Repo("b")
+	if len(b.Mounts) != 1 || b.Mounts[0] != "renamed" {
+		t.Fatalf("b mounts = %+v", b.Mounts)
+	}
+	u, _, _ := store.Repo("u")
+	if len(u.Children) != 1 || u.Children[0].Source != "renamed" || u.Children[0].Dest != "a" {
+		t.Fatalf("u children = %+v", u.Children)
+	}
+	if name, err := store.ActiveName(1); err != nil || name != "renamed" {
+		t.Fatalf("active = %q err=%v", name, err)
+	}
+	if session, err := store.Session(1, "renamed"); err != nil || session != "s1" {
+		t.Fatalf("session = %q err=%v", session, err)
+	}
+
+	if err := store.RenameRepo("b", "renamed"); err == nil {
+		t.Fatal("rename onto existing name should fail")
+	}
+	if err := store.RenameRepo("missing", "other"); err == nil {
+		t.Fatal("rename of missing repo should fail")
+	}
+}

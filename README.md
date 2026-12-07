@@ -155,6 +155,7 @@ The worker and shell images are fixed:
 | --- | --- |
 | `/create <name> <git-url>` | Clone a repository in the base container (or adopt an existing matching checkout) and make it active. Its worker and shell containers start on first use. |
 | `/union <name> <src[:dest]>...` | Create a union context that mounts existing repos or unions under `/workspace/<dest>` in its worker and shell, then make it active. Without `:dest`, the source name is used. |
+| `/rename <old> <new>` | Rename a repo or union, moving its checkout and OpenCode data, updating mounts, unions, sessions, and active contexts, then make it active. Containers restart on next use. |
 | `/restore <name>` | Recreate bot state for a checkout that already exists under `$REPOS_DIR` (using its `origin` remote) and make it active, without cloning or pulling. |
 | `/set <name>` | Select an existing repository as the chat's active context. |
 | `/info` | Show the active repository, worker and shell status, and model. |
@@ -186,6 +187,8 @@ Paths passed to `/dl`, `/ul`, and `/sh` are resolved relative to `/workspace` in
 `/mount <name>` exposes another configured repository's checkout inside the active repository's or union's worker and shell at `/opt/<name>`, so OpenCode sessions and `/sh` can read and edit it. Mounts are stored per context and survive `/stop`. Because Docker bind mounts are fixed at container creation, mounting or unmounting recreates both child containers; OpenCode sessions and git state are preserved.
 
 `/union <name> <src[:dest]>...` creates a context that aggregates existing repositories or unions. Each child is mounted in the union's worker and shell under `/workspace/<dest>`; without `:dest` the source name is used. When a child is itself a union, its mounts are nested under the given destination, so `/union workspace shared:shared repo` places `shared`'s children at `/workspace/shared/*` and `repo` at `/workspace/repo`. `/mount` still works on a union and mounts extra checkouts at `/opt/<name>`. `/purge` removes a union's containers and state without touching its child repositories. Because a union has no checkout of its own, pushing and pulling a union runs over all of its child repositories in order and stops at the first failure.
+
+`/rename <old> <new>` moves the checkout from `/repos/<old>` to `/repos/<new>` and the OpenCode data directory to the new name. It updates `/mount` entries in other contexts, union child sources (an explicit `:dest` stays unchanged), sessions, and every chat's active context. The renamed context and any repo or union that mounts it have their child containers removed so they are recreated with the new paths on next use; the renamed context is then set as the requesting chat's active context.
 
 ### Plan mode and commits
 

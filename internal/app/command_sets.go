@@ -25,6 +25,7 @@ func init() {
 	BotCommands = map[string]HandlerFunc{
 		"create":  (*App).CmdCreate,
 		"union":   (*App).CmdUnion,
+		"rename":  (*App).CmdRename,
 		"restore": (*App).CmdRestore,
 		"set":     (*App).CmdSet,
 		"info":    (*App).CmdInfo,
